@@ -1,0 +1,3 @@
+# TekTık sürümlerinin imza gereksinimi. Kurulu kopyalar yalnızca bunu karşılayan güncellemeleri kurar.
+# Scripts/release.sh her yayından önce yeni derlemeyi bununla karşılaştırır.
+identifier "com.tektik.app" and certificate leaf = H"2b2f45c03d9740f43608ad2f2aadcf78ec5cdfbf"
