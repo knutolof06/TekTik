@@ -1,0 +1,17 @@
+.build/
+dist/
+.swiftpm/
+.DS_Store
+
+# İmzalama kimliği ASLA depoya girmez: onu ele geçiren, kurulu kopyaların kabul edeceği güncellemeler
+# imzalayabilir. Yedeği proje klasörünün DIŞINDA tut; yine de olası kopya adları burada yok sayılır.
+.signing*
+*signing*.zip
+*signing*.tar*
+*signing*.tgz
+*.keychain
+*.keychain-db
+*.p12
+*.pfx
+*.pem
+*.key
