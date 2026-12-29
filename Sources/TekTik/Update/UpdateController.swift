@@ -49,6 +49,9 @@ final class UpdateController: ObservableObject {
     @Published private(set) var updatedFrom: String?
     /// "Bu sürümü atla" denen sürüm (varsa).
     @Published private(set) var skippedVersion: AppVersion?
+    /// Elle yapılan son denetim başarısız olduysa nedeni. (Bulunmuş bir sürüm ekrandayken denetim hatası
+    /// onu silmez; hata bu alanla, eldeki bilginin yanında gösterilir.)
+    @Published private(set) var lastCheckFailure: UpdateChecker.Failure?
 
     let repository: String?
     let currentVersion: AppVersion?
@@ -61,6 +64,9 @@ final class UpdateController: ObservableObject {
     var onAnnounce: ((ReleaseInfo) -> Void)?
     /// Kurulumdan hemen önce (istatistikleri kaydetmek vb. için) çağrılır.
     var willRelaunch: (() -> Void)?
+    /// Kurulum, kullanıcının bilmesi gereken bir sonuçla bittiğinde (hata, elle kurulum, yeniden başlatılamadı)
+    /// çağrılır: bildirim penceresi kapalıysa yeniden gösterilsin diye.
+    var onOutcome: (() -> Void)?
 
     private let defaults: UserDefaults
     private var timer: Timer?
@@ -83,6 +89,7 @@ final class UpdateController: ObservableObject {
         static let postponedUntil = "update.postponedUntil"
         static let pendingFrom = "update.pendingFromVersion"
         static let pendingTo = "update.pendingToVersion"
+        static let incompatible = "update.incompatibleVersion"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -215,7 +222,8 @@ final class UpdateController: ObservableObject {
         guard isConfigured, isAutomatic(), !isBusy, !isSettled else { return }
         // Hatırlatma ağ denetimine bağlı değildir: bulunan sürüm ekranda bekliyorsa ve "Daha Sonra"
         // süresi dolduysa yeniden sor.
-        if case .available(let release) = phase { announce(release, force: false) }
+        // (Kurulum hatası ya da elle kurulum ekranında kalmış bir sürüm de hatırlatılır.)
+        if let release = availableRelease { announce(release, force: false) }
         guard !checkInFlight,
               UpdateSchedule.isCheckDue(now: Date(), lastSuccess: defaults.object(forKey: Key.lastSuccess) as? Date,
                                         lastAttempt: defaults.object(forKey: Key.lastAttempt) as? Date) else { return }
@@ -234,6 +242,8 @@ final class UpdateController: ObservableObject {
         checkTask?.cancel()
         // Kendiliğinden denetim, ekranda duran bir sonucu (bulunan sürüm, hata) sessizce silmesin.
         let previous = phase
+        let known = availableRelease
+        if userInitiated { lastCheckFailure = nil }
         if userInitiated || previous == .idle || previous == .upToDate { phase = .checking }
         checkInFlight = true
         defaults.set(Date(), forKey: Key.lastAttempt)
@@ -253,6 +263,7 @@ final class UpdateController: ObservableObject {
                 let now = Date()
                 self.defaults.set(now, forKey: Key.lastSuccess)
                 self.lastChecked = now
+                self.lastCheckFailure = nil
                 guard let release = result.release, release.version > current else {
                     self.phase = .upToDate
                     return
@@ -260,11 +271,19 @@ final class UpdateController: ObservableObject {
                 // Atlanan sürüm artık en son sürüm değilse (yenisi çıktı ya da o sürüm geri çekildi) kaydı sil.
                 if let skipped = self.skippedVersion, skipped != release.version { self.setSkipped(nil) }
                 self.adopt(release, userInitiated: userInitiated)
-                self.announce(release, force: userInitiated)
+                // "Atla" denmiş sürüm, kullanıcı elle denetlese de bildirim penceresiyle sorulmaz (Ayarlar'da görünür).
+                self.announce(release, force: userInitiated && release.version != self.skippedVersion)
             case .failure(let error):
                 // Kendiliğinden denetimdeki hata gürültü yapmaz; önceki durum korunur, bir saat sonra yeniden denenir.
                 if userInitiated {
-                    self.phase = .checkFailed(error as? UpdateChecker.Failure ?? .network(error.localizedDescription))
+                    let failure = error as? UpdateChecker.Failure ?? .network(error.localizedDescription)
+                    if known != nil {
+                        // Bulunmuş bir sürüm vardı: ağ hatası onu (ve kurma olanağını) silmesin.
+                        self.phase = previous
+                        self.lastCheckFailure = failure
+                    } else {
+                        self.phase = .checkFailed(failure)
+                    }
                 } else if self.phase == .checking {
                     self.phase = previous
                 }
@@ -296,6 +315,8 @@ final class UpdateController: ObservableObject {
             guard UpdateSchedule.shouldAnnounce(latest: release.version, current: current, skipped: skippedVersion,
                                                 postponedUntil: defaults.object(forKey: Key.postponedUntil) as? Date,
                                                 now: now) else { return }
+            // Bu Mac'te kurulamayacağı anlaşılan sürüm her gün yeniden sorulmaz.
+            guard !isKnownIncompatible(release.version) else { return }
             if let last = lastAnnounced, last.version == release.version, now >= last.at,
                now.timeIntervalSince(last.at) < UpdateSchedule.remindInterval { return }
         }
@@ -336,7 +357,13 @@ final class UpdateController: ObservableObject {
     /// Elle kurulacak (ya da yarıda kalan kurulumdan kalan) paketi Finder'da gösterir.
     func revealExported() {
         switch phase {
-        case .manual(_, let exported?, _): NSWorkspace.shared.activateFileViewerSelecting([exported])
+        case .manual(_, let exported?, _):
+            // Kullanıcı paketi bu arada taşımış ya da silmiş olabilir: olmayan bir dosyayı gösterme.
+            if FileManager.default.fileExists(atPath: exported.path) {
+                NSWorkspace.shared.activateFileViewerSelecting([exported])
+            } else {
+                resetToAvailable()
+            }
         case .stranded(_, let old): NSWorkspace.shared.activateFileViewerSelecting([old])
         default: break
         }
@@ -412,13 +439,19 @@ final class UpdateController: ObservableObject {
             }
             do {
                 let shown = release
-                let prepared = try await UpdateInstaller.prepare(release: release, asset: asset, current: current, download: download) { fraction in
+                let prepared = try await UpdateInstaller.prepare(release: release, asset: asset, current: current, download: download, progress: { fraction in
                     Task { @MainActor in
                         guard let self, case .downloading(let active, let previous) = self.phase, active == shown,
                               fraction - previous >= 0.01 || fraction >= 1 else { return }
                         self.phase = .downloading(shown, fraction: fraction)
                     }
-                }
+                }, verifying: {
+                    // İndirme bitti; doğrulama sürerken "indiriliyor %100 / Vazgeç" görünmesin.
+                    Task { @MainActor in
+                        guard let self, case .downloading(let active, _) = self.phase, active == shown else { return }
+                        self.phase = .installing(shown)
+                    }
+                })
                 guard let self else { return UpdateInstaller.discard(prepared) }
                 guard !Task.isCancelled else {
                     UpdateInstaller.discard(prepared)
@@ -427,7 +460,7 @@ final class UpdateController: ObservableObject {
                     return
                 }
                 self.phase = .installing(release)
-                self.finishInstall(prepared, release: release, from: current)
+                await self.finishInstall(prepared, release: release, from: current)
             } catch {
                 guard let self else { return }
                 self.download = nil
@@ -437,39 +470,67 @@ final class UpdateController: ObservableObject {
                     self.phase = .available(release)
                 case .notInstallable(let problem):
                     self.selfInstallProblem = problem
-                    self.phase = .manual(release, exported: nil, reason: .location(problem))
+                    self.settle(.manual(release, exported: nil, reason: .location(problem)))
                 default:
-                    self.phase = .installFailed(release, failure)
+                    if failure.isIncompatibility { self.noteIncompatible(release.version) }
+                    self.settle(.installFailed(release, failure))
                 }
             }
         }
     }
 
-    private func finishInstall(_ prepared: UpdateInstaller.Prepared, release: ReleaseInfo, from current: AppVersion) {
+    /// Kurulumun dosya işinin sonucu (ana iş parçacığının dışında üretilir).
+    private enum InstallOutcome: Sendable {
+        case installed(UpdateInstaller.Installed)
+        /// Doğrulandı ama yerine konamadı: doğrulanmış paket elle taşınmak üzere dışarıda.
+        case manual(exported: URL, reason: ManualReason)
+        case stranded(URL)
+        case failed(UpdateInstaller.Failure)
+    }
+
+    private func finishInstall(_ prepared: UpdateInstaller.Prepared, release: ReleaseInfo, from current: AppVersion) async {
         download = nil
-        if case .failure(let problem) = UpdateInstaller.installLocation() {
-            // Paket doğrulandı ama bu kopya yerine koyamıyor: doğrulanmış paketi elle taşınmak üzere dışarı ver.
-            fallBackToManual(prepared, release: release, reason: .location(problem))
-            return
-        }
+        // Yerine koyma (ve gerekirse İndirilenler'e kopyalama) dosya işidir; arayüzü bekletmesin.
+        let outcome = await Task.detached(priority: .userInitiated) { () -> InstallOutcome in
+            // İndirilenler'e konamazsa doğrulanmış paket çalışma klasöründe kalır ve oradan gösterilir.
+            // (Atıp kullanıcıyı doğrulanmamış bir indirmeye yönlendirmek güvenceyi boşa çıkarırdı.)
+            func handOver(_ reason: ManualReason) -> InstallOutcome {
+                .manual(exported: UpdateInstaller.exportForManualInstall(prepared) ?? prepared.appURL, reason: reason)
+            }
+            if case .failure(let problem) = UpdateInstaller.installLocation() {
+                // Paket doğrulandı ama bu kopya yerine koyamıyor.
+                return handOver(.location(problem))
+            }
+            do {
+                return .installed(try UpdateInstaller.install(prepared))
+            } catch UpdateInstaller.Failure.replace(let detail) {
+                // Doğrulandı ama yerine konamadı (izin, sistem koruması…).
+                return handOver(.replaceDenied(detail))
+            } catch UpdateInstaller.Failure.notInstallable(let problem) {
+                return handOver(.location(problem))
+            } catch UpdateInstaller.Failure.stranded(let old) {
+                return .stranded(old)
+            } catch {
+                UpdateInstaller.discard(prepared)
+                return .failed(error as? UpdateInstaller.Failure ?? .replace(error.localizedDescription))
+            }
+        }.value
+
         let installed: UpdateInstaller.Installed
-        do {
-            installed = try UpdateInstaller.install(prepared)
-        } catch UpdateInstaller.Failure.replace(let detail) {
-            // Doğrulandı ama yerine konamadı (izin, sistem koruması…).
-            fallBackToManual(prepared, release: release, reason: .replaceDenied(detail))
+        switch outcome {
+        case .installed(let value):
+            installed = value
+        case .manual(let exported, let reason):
+            settle(.manual(release, exported: exported, reason: reason))
+            NSWorkspace.shared.activateFileViewerSelecting([exported])
             return
-        } catch UpdateInstaller.Failure.notInstallable(let problem) {
-            fallBackToManual(prepared, release: release, reason: .location(problem))
-            return
-        } catch UpdateInstaller.Failure.stranded(let old) {
+        case .stranded(let old):
             // Çok nadir: yer değiştirme yarıda kaldı ve geri alınamadı. Eski paket silinmedi; yerini göster.
-            phase = .stranded(release, old)
+            settle(.stranded(release, old))
             NSWorkspace.shared.activateFileViewerSelecting([old])
             return
-        } catch {
-            UpdateInstaller.discard(prepared)
-            phase = .installFailed(release, error as? UpdateInstaller.Failure ?? .replace(error.localizedDescription))
+        case .failed(let failure):
+            settle(.installFailed(release, failure))
             return
         }
         exitCleanup.append(contentsOf: installed.cleanup)
@@ -478,6 +539,7 @@ final class UpdateController: ObservableObject {
         defaults.set(current.description, forKey: Key.pendingFrom)
         defaults.set(prepared.version.description, forKey: Key.pendingTo)
         defaults.removeObject(forKey: Key.postponedUntil)
+        defaults.removeObject(forKey: Key.incompatible)
         setSkipped(nil)
         willRelaunch?()
         defaults.synchronize()
@@ -485,8 +547,35 @@ final class UpdateController: ObservableObject {
             // Bildirim penceresi "yeniden başlatılıyor" yazısını bir an göstersin.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { NSApp.terminate(nil) }
         } else {
-            phase = .needsRestart(release)
+            settle(.needsRestart(release))
         }
+    }
+
+    /// Kurulumun kullanıcıya gösterilmesi gereken bir sonucunu işler.
+    private func settle(_ outcome: Phase) {
+        phase = outcome
+        onOutcome?()
+    }
+
+    // MARK: Bu Mac'te kurulamayan sürüm
+
+    /// Sürüm + sistem + işlemci: sistem güncellenirse (ya da uygulama başka kipte çalışırsa) kayıt geçersizleşir.
+    private func incompatibilityMark(_ version: AppVersion) -> String {
+        #if arch(arm64)
+        let processor = "arm64"
+        #else
+        let processor = "x86_64"
+        #endif
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(version)@\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)/\(processor)"
+    }
+
+    private func noteIncompatible(_ version: AppVersion) {
+        defaults.set(incompatibilityMark(version), forKey: Key.incompatible)
+    }
+
+    private func isKnownIncompatible(_ version: AppVersion) -> Bool {
+        defaults.string(forKey: Key.incompatible) == incompatibilityMark(version)
     }
 
     /// "Yeni sürüm yerinde ama yeniden başlatılamadı" durumunda: uygulamadan çıkar (bir kez daha yeniden
@@ -495,14 +584,6 @@ final class UpdateController: ObservableObject {
         guard case .needsRestart = phase else { return }
         if let destination = installedDestination { UpdateInstaller.scheduleRelaunch(of: destination) }
         NSApp.terminate(nil)
-    }
-
-    private func fallBackToManual(_ prepared: UpdateInstaller.Prepared, release: ReleaseInfo, reason: ManualReason) {
-        // İndirilenler'e konamazsa doğrulanmış paket çalışma klasöründe kalır ve oradan gösterilir.
-        // (Atıp kullanıcıyı doğrulanmamış bir indirmeye yönlendirmek güvenceyi boşa çıkarırdı.)
-        let exported = UpdateInstaller.exportForManualInstall(prepared) ?? prepared.appURL
-        phase = .manual(release, exported: exported, reason: reason)
-        NSWorkspace.shared.activateFileViewerSelecting([exported])
     }
 
     func cancelDownload() {
@@ -527,6 +608,9 @@ final class UpdateController: ObservableObject {
         case .unsignedBuild:
             return T("Bu kopya kalıcı bir kimlikle imzalanmamış; güncellemenin aynı kaynaktan geldiği doğrulanamaz. Yeni sürümü elle kur.",
                      "This copy is not signed with a stable identity, so an update cannot be verified as coming from the same source. Install the new version by hand.")
+        case .sourceBuild:
+            return T("Bu kopya kaynaktan derlenmiş ve yayımlanan sürümlerden farklı bir imza taşıyor; yayımlanan paketler onunla doğrulanamaz. Güncellemek için kaynağı güncelleyip yeniden derle (git pull, ardından Scripts/build-app.sh --install).",
+                     "This copy was built from source and carries a different signature from the published releases, so published packages cannot be verified against it. To update, pull the source and build again (git pull, then Scripts/build-app.sh --install).")
         }
     }
 
@@ -615,8 +699,14 @@ final class UpdateController: ObservableObject {
             return T("Paketin imzası bu TekTık’ın imzasıyla aynı kaynaktan değil ya da bozuk (\(detail)). Güvenlik nedeniyle kurulmadı.",
                      "The package’s signature is damaged or not from the same source as this TekTık (\(detail)). It was not installed, for safety.")
         case .unexpectedContent(let path):
-            return T("Pakette imzanın kapsamadığı bir öğe var (\(path)). Güvenlik nedeniyle kurulmadı.",
-                     "The package contains an item its signature does not cover (\(path)). It was not installed, for safety.")
+            // Ad paketten gelir (güvenilmeyen veri): yalnızca son bileşeni, zararsız karakterlerle ve kısaltarak göster.
+            let last = path.split(separator: "/").last.map(String.init) ?? ""
+            let safe = String(last.unicodeScalars.map { scalar -> Character in
+                let allowed = scalar.isASCII && (scalar.properties.isAlphabetic || ("0"..."9").contains(Character(scalar)) || "._- ".unicodeScalars.contains(scalar))
+                return allowed ? Character(scalar) : "?"
+            }.prefix(40))
+            return T("Pakette beklenmeyen ya da imzanın kapsamadığı bir öğe var (\(safe)). Güvenlik nedeniyle kurulmadı.",
+                     "The package contains an item that is unexpected or not covered by its signature (\(safe)). It was not installed, for safety.")
         case .wrongApp:
             return T("Paketin içinden TekTık çıkmadı. Kurulmadı.", "The package does not contain TekTık. Nothing was installed.")
         case .wrongArchitecture:

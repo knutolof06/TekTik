@@ -38,6 +38,13 @@ public struct ZipArchive {
 
     public static let maxEntries = 5_000
     public static let maxTotalBytes = 300 * 1024 * 1024
+    /// Bir adın en büyük uzunluğu (bayt) ve en çok kaç bileşenden oluşabileceği. Gerçek paket 4 düzey
+    /// derinliktedir; sınırsız derinlik küçük bir arşivle yüz binlerce klasör açtırabilir ve silinemeyecek
+    /// kadar uzun yollar üretebilirdi.
+    public static let maxNameBytes = 400
+    public static let maxDepth = 16
+    /// Açma sırasında oluşturulabilecek en çok klasör sayısı.
+    public static let maxDirectories = 2_000
 
     public let entries: [Entry]
     private let data: Data
@@ -116,11 +123,14 @@ public struct ZipArchive {
     static func componentBytes(_ raw: [UInt8]) -> [[UInt8]]? {
         var bytes = raw[...]
         if bytes.last == 0x2F { bytes = bytes.dropLast() }
-        guard !bytes.isEmpty, raw.count <= 1_000 else { return nil }
+        guard !bytes.isEmpty, raw.count <= maxNameBytes else { return nil }
         var parts: [[UInt8]] = []
         for slice in bytes.split(separator: 0x2F, omittingEmptySubsequences: false) {
             let part = Array(slice)
-            guard !part.isEmpty, part.count <= 255, part != [0x2E], part != [0x2E, 0x2E] else { return nil }
+            // "." ve ".." yok; ".." ile BAŞLAYAN adlar da yok (macOS çekirdeği "..namedfork" adını yol içinde
+            // özel yorumlar; böyle bir klasör yol üzerinden okunamaz ve silinemez).
+            guard !part.isEmpty, part.count <= 255, part != [0x2E], !part.starts(with: [0x2E, 0x2E]) else { return nil }
+            guard parts.count < maxDepth else { return nil }
             // Denetim karakterleri (NUL dahil), DEL ve ters eğik çizgi yok. Bölme baytla yapıldığı için
             // bileşenin içinde "/" kalamaz; yine de açıkça reddet.
             guard !part.contains(where: { $0 < 0x20 || $0 == 0x7F || $0 == 0x5C || $0 == 0x2F }) else { return nil }
@@ -148,6 +158,9 @@ public struct ZipArchive {
         var planned: [Planned] = []
         // Dosya sistemi büyük/küçük harfe ve Unicode biçimine duyarsızdır: aynı yere düşen kayıtları reddet.
         // Anahtarlar bileşen DİZİSİ olarak tutulur (birleştirilmiş metin yine yazı birimi tuzağına düşerdi).
+        // Bu yalnızca bir ön süzgeçtir: dosya sisteminin kendi eşleme kuralları (ör. "ß" = "ss") burada tam
+        // taklit edilemez. Kesin hakem açma sırasındaki dosya sistemidir: `extract`, kendi oluşturmadığı bir
+        // adla karşılaşırsa durur.
         var seen = Set<[String]>()
         var files = Set<[String]>()
         // Her klasör yolu tek bir yazımla geçmeli ("Contents" ile "contents" aynı klasöre karışmasın).
@@ -186,42 +199,73 @@ public struct ZipArchive {
     ///
     /// Her bileşen, üst klasörün AÇIK tanıtıcısına göre ve ham baytlarıyla oluşturulur (`mkdirat`/`openat`);
     /// yol metni birleştirilip yeniden yorumlanmaz. Böylece ayrıştırıcıda bir hata olsa bile tek bir bileşen
-    /// birden çok yol öğesi gibi davranamaz, sembolik bağ izlenmez, var olan dosyanın üzerine yazılmaz ve
-    /// adlar arşivdeki bayt dizilimiyle (Unicode biçimi değişmeden) diske geçer; imza mührü bunu gerektirir.
+    /// birden çok yol öğesi gibi davranamaz, sembolik bağ izlenmez, var olan hiçbir şeyin üzerine yazılmaz
+    /// (ne dosyanın ne klasörün: bu açmanın kendi oluşturmadığı bir adla karşılaşılırsa durulur) ve adlar
+    /// arşivdeki bayt dizilimiyle (Unicode biçimi değişmeden) diske geçer; imza mührü bunu gerektirir.
+    /// Başarısız olursa yarım açılmış ağaç silinir.
     @discardableResult
     public func extract(to directory: URL, root: String) throws -> URL {
         let planned = try plan(root: root)
+        // Yol uzunluğu sistem sınırının (1024) altında kalmalı: daha uzun yollar oluşturulabilir ama
+        // yol üzerinden silinemez.
+        let longest = planned.map(\.entry.nameBytes.count).max() ?? 0
+        guard directory.path.utf8.count + 1 + longest < 1_000 else { throw Failure.unsafeEntry("yol çok uzun") }
         let base = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard base >= 0 else { throw Failure.corrupt("hedef klasör açılamadı") }
         defer { close(base) }
         let rootBytes = Array(root.utf8)
         guard Self.withName(rootBytes, { mkdirat(base, $0, 0o755) }) == 0 else { throw Failure.corrupt("hedef zaten var") }
+        do {
+            try write(planned, base: base, rootBytes: rootBytes)
+        } catch {
+            Self.removeTree(in: base, name: rootBytes)
+            throw error
+        }
+        return directory.appendingPathComponent(root, isDirectory: true)
+    }
 
+    private func write(_ planned: [Planned], base: Int32, rootBytes: [UInt8]) throws {
+        // Kök klasörün izinleri umask'tan bağımsız olmalı.
+        let rootDescriptor = Self.withName(rootBytes) { openat(base, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        guard rootDescriptor >= 0 else { throw Failure.corrupt("hedef klasör açılamadı") }
+        let rootReady = fchmod(rootDescriptor, 0o755) == 0
+        close(rootDescriptor)
+        guard rootReady else { throw Failure.corrupt("hedef klasör açılamadı") }
+
+        // Bu açmanın oluşturduğu klasörler, tam bayt yollarıyla. Bir klasör ya bu kümededir ya da ŞİMDİ
+        // oluşturulur; "zaten var" yanıtı, dosya sisteminin başka yazımlı bir adı aynı saydığı anlamına
+        // gelir ve reddedilir.
+        var created: Set<[[UInt8]]> = [[rootBytes]]
         for item in planned {
             let parents = item.entry.isDirectory ? item.components : Array(item.components.dropLast())
             var current = dup(base)
             guard current >= 0 else { throw Failure.corrupt("hedef klasör açılamadı") }
             defer { close(current) }
-            for component in parents {
-                let status: Int32 = Self.withName(component) { mkdirat(current, $0, 0o755) == 0 ? 0 : errno }
-                let created = status == 0
-                guard created || status == EEXIST else { throw Failure.corrupt(item.entry.name) }
+            for (index, component) in parents.enumerated() {
+                let path = Array(parents[...index])
+                var isNew = false
+                if !created.contains(path) {
+                    guard created.count < Self.maxDirectories else { throw Failure.tooLarge }
+                    guard Self.withName(component, { mkdirat(current, $0, 0o755) }) == 0 else { throw Failure.unsafeEntry(item.entry.name) }
+                    created.insert(path)
+                    isNew = true
+                }
                 let next = Self.withName(component) { openat(current, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
                 guard next >= 0 else { throw Failure.corrupt(item.entry.name) }
-                if created { fchmod(next, 0o755) }   // umask'tan bağımsız
                 close(current)
                 current = next
+                if isNew, fchmod(current, 0o755) != 0 { throw Failure.corrupt(item.entry.name) }   // umask'tan bağımsız
             }
             guard !item.entry.isDirectory, let leaf = item.components.last else { continue }
             let contents = try contentsOf(item.entry)
             let mode: mode_t = item.entry.mode & 0o100 != 0 ? 0o755 : 0o644
             let file = Self.withName(leaf) { openat(current, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode) }
-            guard file >= 0 else { throw Failure.corrupt(item.entry.name) }
+            guard file >= 0 else { throw Failure.unsafeEntry(item.entry.name) }
             defer { close(file) }
             let complete = contents.withUnsafeBytes { buffer -> Bool in
                 var offset = 0
                 while offset < buffer.count {
-                    let written = write(file, buffer.baseAddress! + offset, buffer.count - offset)
+                    let written = Darwin.write(file, buffer.baseAddress! + offset, buffer.count - offset)
                     if written < 0 && errno == EINTR { continue }
                     guard written > 0 else { return false }
                     offset += written
@@ -230,7 +274,31 @@ public struct ZipArchive {
             }
             guard complete, fchmod(file, mode) == 0 else { throw Failure.corrupt(item.entry.name) }
         }
-        return directory.appendingPathComponent(root, isDirectory: true)
+    }
+
+    /// `parent` tanıtıcısına göre `name` adlı ağacı siler. Yol metni kullanmaz; bu yüzden yol uzunluğundan
+    /// ve özel adlardan etkilenmez, sembolik bağları izlemez.
+    static func removeTree(in parent: Int32, name: [UInt8], depth: Int = 0) {
+        let descriptor = withName(name) { openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+        if descriptor >= 0 {
+            if depth < 64, let handle = fdopendir(descriptor) {
+                var children: [[UInt8]] = []
+                while let entry = readdir(handle) {
+                    let length = Int(entry.pointee.d_namlen)
+                    let child: [UInt8] = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
+                        pointer.withMemoryRebound(to: UInt8.self, capacity: length) { Array(UnsafeBufferPointer(start: $0, count: length)) }
+                    }
+                    if child != [0x2E], child != [0x2E, 0x2E] { children.append(child) }
+                }
+                for child in children where withName(child, { unlinkat(dirfd(handle), $0, 0) }) != 0 {
+                    removeTree(in: dirfd(handle), name: child, depth: depth + 1)
+                }
+                closedir(handle)
+            } else {
+                close(descriptor)
+            }
+        }
+        _ = withName(name) { unlinkat(parent, $0, AT_REMOVEDIR) }
     }
 
     /// Ham baytları C dizgisi olarak verir (bileşenlerde NUL bulunmadığı önceden doğrulanmıştır).

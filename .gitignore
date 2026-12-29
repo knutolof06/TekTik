@@ -15,3 +15,9 @@ dist/
 *.pfx
 *.pem
 *.key
+*signing*.dmg
+*signing*.gz
+*signing*.bz2
+*signing*.xz
+*signing*.7z
+*signing*.sparse*

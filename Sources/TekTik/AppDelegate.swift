@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if ProcessInfo.processInfo.environment["TEKTIK_TEST_AUTOINSTALL"] == "1" { self?.state.updates.install() }
             #endif
         }
+        // Kurulum bir hata ya da "elle kur" sonucuyla bittiyse (pencere bu arada kapatılmış olsa da) göster.
+        state.updates.onOutcome = { [weak self] in self?.updateBanner.show() }
         installMainMenu()
         installTerminationHandler()
 

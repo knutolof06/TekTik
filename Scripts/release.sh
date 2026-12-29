@@ -49,7 +49,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$VERSION" ] || die "$USAGE"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "sürüm numarası 1.2.3 biçiminde olmalı: '$VERSION'"
+# Baştaki sıfırlar ve aşırı uzun sayılar yok ("01.2.3", sıralamayı ve uygulamanın karşılaştırmasını şaşırtırdı).
+PART='(0|[1-9][0-9]{0,8})'
+[[ "$VERSION" =~ ^$PART\.$PART\.$PART$ ]] || die "sürüm numarası 1.2.3 biçiminde olmalı: '$VERSION'"
 TAG="v$VERSION"
 # Göreli not dosyası, betiğin çağrıldığı klasöre göredir (depo köküne göre değil).
 case "$NOTES_FILE" in /*|"") ;; *) NOTES_FILE="$ORIG_PWD/$NOTES_FILE" ;; esac
@@ -58,12 +60,18 @@ case "$NOTES_FILE" in /*|"") ;; *) NOTES_FILE="$ORIG_PWD/$NOTES_FILE" ;; esac
 command -v gh >/dev/null 2>&1 || die "GitHub komut satırı aracı (gh) kurulu değil:  brew install gh"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "burası bir git deposu değil"
 REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" || die "GitHub deposu bulunamadı (gh auth login / git remote?)"
+git rev-parse -q --verify HEAD >/dev/null || die "bu depoda henüz hiç işleme yok. Önce kodu işle:  git add -A && git commit -m \"İlk sürüm\""
+START_HEAD="$(git rev-parse HEAD)"
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 [ "$BRANCH" != "HEAD" ] || die "bir dalın üzerinde değilsin (detached HEAD). Önce bir dala geç:  git switch main"
 # İmzalama kimliğinin bir kopyası proje klasöründe duruyorsa hiçbir şey yapma: yanlışlıkla işlenip herkese
 # açık depoya giderse, onu alan herkes kurulu kopyaların kabul edeceği güncellemeler imzalayabilir.
-SECRETS="$(git status --porcelain --ignored --untracked-files=all | sed 's/^...//' \
-  | grep -iE '(^|/)[^/]*signing[^/]*\.(zip|tar|tgz|gz|dmg)$|\.(keychain|keychain-db|p12|pfx|pem|key)$' | grep -v '^\.signing/' || true)"
+[ -z "$(git ls-files -- .signing | head -1)" ] \
+  || die ".signing/ klasörü git tarafından İZLENİYOR. Bu, imzalama kimliğinin depoya girdiği anlamına gelir; yayımlama. (git rm -r --cached .signing — daha önce gönderildiyse kimlik artık gizli sayılmaz.)"
+# İzlenen, izlenmeyen ve yok sayılan bütün dosyalara bakılır (adlar ham hâliyle, tırnaklanmadan).
+SECRETS="$(git ls-files -z --cached --others | tr '\0' '\n' | grep -v -E '^(\.signing|\.build)/' \
+  | grep -iE '(^|/)[^/]*signing[^/]*\.(zip|tar|tgz|gz|bz2|xz|7z|dmg|sparseimage)$|(^|/)[^/]*signing[^/]*\.sparsebundle(/|$)|\.(keychain|keychain-db|p12|pfx|pem|key)$' \
+  | head -20 || true)"
 [ -z "$SECRETS" ] || die "proje klasöründe imzalama kimliğine benzeyen dosyalar var; depo klasörünün DIŞINA taşı:
 $SECRETS"
 # CHANGELOG.md dışında işlenmemiş değişiklik olmamalı (notları yazıp doğrudan yayımlayabilesin diye o serbest).
@@ -94,6 +102,11 @@ gh release view "$TAG" >/dev/null 2>&1 && RELEASED=1
 RESUME=0
 TAG_COMMIT="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || true)"
 if [ -n "$TAG_COMMIT" ] && [ "$TAG_COMMIT" = "$(git rev-parse HEAD)" ]; then
+  # Etiket gerçekten BU sürümün işlemesinde mi? (Elle, yanlış yere atılmış bir etiket yayını başlatmasın.)
+  [ "$(git show HEAD:VERSION 2>/dev/null | tr -d '[:space:]')" = "$VERSION" ] \
+    || die "$TAG etiketi bu işlemede ama işlemedeki VERSION dosyası $VERSION değil. Etiketi sil ve yeniden dene:  git tag -d $TAG"
+  git cat-file -e "HEAD:Resources/release-identity.txt" 2>/dev/null \
+    || die "$TAG etiketi bu işlemede ama işlemede Resources/release-identity.txt yok. Etiketi sil ve yeniden dene:  git tag -d $TAG"
   RESUME=1
   echo "▸ $TAG etiketi zaten bu işlemede; yarım kalan yayın sürdürülüyor."
 elif [ -n "$TAG_COMMIT" ]; then
@@ -113,7 +126,6 @@ fi
 # Sürüm notları: kullanıcı güncelleme sorusunda bunları görür.
 WORK="$(mktemp -d)"
 OLD_VERSION="$(cat VERSION)"
-COMMITTED=0
 STAGED=0
 IDENTITY_WRITTEN=0
 IDENTITY_TRACKED=0
@@ -122,7 +134,9 @@ cleanup() {
   rm -rf "$WORK"
   # Yayın işlenmeden bittiyse (hata, Ctrl-C, deneme) depoyu başladığı hâle getir ki bir sonraki
   # çalıştırma "işlenmemiş değişiklik var" diye takılmasın. CHANGELOG.md'nin içeriğine dokunulmaz.
-  if [ "$COMMITTED" -eq 0 ]; then
+  # "İşlendi mi?" sorusunun yanıtı bir bayrak değil, deponun kendisidir (işleme ile bayrak arasında
+  # kesilen bir çalıştırma, işlenmiş VERSION dosyasını eskiye çevirmesin).
+  if [ "$RESUME" -eq 0 ] && [ "$(git rev-parse -q --verify HEAD 2>/dev/null)" = "$START_HEAD" ]; then
     if [ "$STAGED" -eq 1 ]; then
       for path in VERSION CHANGELOG.md "$IDENTITY_FILE"; do git reset -q -- "$path" 2>/dev/null || true; done
     fi
@@ -158,8 +172,10 @@ printf '%s\n' "$VERSION" > VERSION
 REQUIRE_UNIVERSAL=1
 [ "$SINGLE_ARCH" -eq 0 ] || REQUIRE_UNIVERSAL=0
 env -u TEKTIK_VERSION -u TEKTIK_DIST -u TEKTIK_UPDATE_REPO -u TEKTIK_TEST_HOOKS \
-  TEKTIK_REQUIRE_UNIVERSAL="$REQUIRE_UNIVERSAL" "$ROOT/Scripts/build-app.sh"
+  TEKTIK_REQUIRE_UNIVERSAL="$REQUIRE_UNIVERSAL" TEKTIK_RELEASE_BUILD=1 "$ROOT/Scripts/build-app.sh"
 APP="$ROOT/dist/$APP_NAME.app"
+! /usr/libexec/PlistBuddy -c 'Print :TekTikSourceBuild' "$APP/Contents/Info.plist" >/dev/null 2>&1 \
+  || die "paket \"kaynaktan derlendi\" işareti taşıyor; yayımlanamaz"
 BUILT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 [ "$BUILT" = "$VERSION" ] || die "derlenen sürüm ($BUILT) istenenle ($VERSION) aynı değil"
 # İki işlemci türü de pakette olmalı: tek mimarili bir güncelleme, diğer türdeki Mac'lerde çalışan
@@ -227,7 +243,6 @@ if [ "$RESUME" -eq 0 ]; then
     git commit --quiet -m "Sürüm $VERSION"
   fi
 fi
-COMMITTED=1
 # Önce dal gönderilir; etiket ancak gönderim başarılıysa atılır. Böylece reddedilen bir gönderim geride
 # yanlış işlemeyi gösteren bir etiket bırakmaz (yeniden çalıştırmak yeterlidir).
 git push --quiet origin "$BRANCH" \

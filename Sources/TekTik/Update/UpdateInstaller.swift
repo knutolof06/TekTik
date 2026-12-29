@@ -9,7 +9,8 @@ import TekTikCore
 ///  2. özet       — GitHub bir SHA-256 özeti bildirdiyse tutmalı (aktarım bozulmasına karşı)
 ///  3. aç         — `ZipArchive`: yalnızca `TekTik.app/` altında düz dosya ve klasörler
 ///  4. imza       — mühür sağlam VE çalışan TekTık'ın kendi imza gereksinimini karşılıyor (asıl güvence)
-///  5. içerik     — pakette mührün adını saymadığı tek bir dosya ya da klasör yok (`BundleContents`)
+///  5. içerik     — pakette mührün adını saymadığı tek bir dosya ya da klasör yok (`BundleContents`);
+///                  program dosyasının yerleşimi derleme araçlarının ürettiği biçimde (`MachOLayout`)
 ///  6. kimlik     — paket kimliği aynı, sürüm gerçekten daha yeni ve duyurulan sürümle aynı, bu işlemcide çalışır
 ///  7. yerine koy — aynı birimde paketin tamamı yer değiştirir (tek adımda; olmazsa eski dışarı, yeni içeri);
 ///                  yerindeki paket yeniden doğrulanır, sorun olursa eskisi geri konur
@@ -58,6 +59,14 @@ enum UpdateInstaller {
             default: return false
             }
         }
+
+        /// Yeniden denemekle değişmeyecek, bu Mac'e özgü uyumsuzluk (sistem eski ya da işlemci farklı).
+        var isIncompatibility: Bool {
+            switch self {
+            case .needsNewerSystem, .wrongArchitecture: return true
+            default: return false
+            }
+        }
     }
 
     enum DownloadProblem: Equatable {
@@ -79,6 +88,9 @@ enum UpdateInstaller {
         case notWritable
         /// Geçici (ad-hoc) imzalı ya da imzasız: hiçbir güncelleme "aynı imzacıdan" sayılamaz.
         case unsignedBuild
+        /// Kaynaktan, yayımlanan sürümlerinkinden başka bir kimlikle derlenmiş: resmî paketler bu kopyanın
+        /// imzasını taşımaz (doğrulama her seferinde "başka kaynak" derdi). Güncelleme: yeniden derlemek.
+        case sourceBuild
 
         /// Bu kopya paketi yerine koyamaz ama İNDİRİP DOĞRULAYABİLİR mi? (Kimliği sağlam, yalnızca yeri
         /// uygun değil.) Öyleyse doğrulanmış paket elle taşınmak üzere İndirilenler'e konur; değilse
@@ -86,18 +98,18 @@ enum UpdateInstaller {
         var canStillVerify: Bool {
             switch self {
             case .translocated, .notWritable: return true
-            case .notABundle, .unsignedBuild: return false
+            case .notABundle, .unsignedBuild, .sourceBuild: return false
             }
         }
     }
 
-    struct Installed {
+    struct Installed: Sendable {
         let destination: URL
         /// Artık gerekmeyen kalıntılar (eski paket, çalışma klasörü). Eski süreç kapanırken silinir.
         let cleanup: [URL]
     }
 
-    struct Prepared {
+    struct Prepared: Sendable {
         /// Doğrulanmış yeni paket (çalışma klasörünün içinde).
         let appURL: URL
         let workDirectory: URL
@@ -119,7 +131,22 @@ enum UpdateInstaller {
 
     static func identity() -> Result<CodeSignature.Identity, LocationProblem> {
         guard let own = CodeSignature.own(), !own.isAdHoc else { return .failure(.unsignedBuild) }
+        // Derleme betiği, imzası yayın kimliğiyle aynı olmayan derlemeleri işaretler.
+        if Bundle.main.object(forInfoDictionaryKey: "TekTikSourceBuild") as? Bool == true { return .failure(.sourceBuild) }
         return .success(own)
+    }
+
+    /// Bu süreçte çalışabilecek işlemci dilimleri. Çevrilerek (Rosetta ile) çalışan bir süreç için Mac'in
+    /// asıl işlemcisi arm64'tür; yalnızca arm64 içeren bir paket de orada çalışır.
+    static var runnableCPUs: [MachOLayout.CPU] {
+        #if arch(arm64)
+        return [.arm64]
+        #else
+        var translated: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let isTranslated = sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0) == 0 && translated == 1
+        return isTranslated ? [.x86_64, .arm64] : [.x86_64]
+        #endif
     }
 
     // MARK: İndir + aç + doğrula
@@ -129,7 +156,8 @@ enum UpdateInstaller {
     /// Yalnızca imza kimliği şarttır; kopyanın yeri yazılabilir olmasa da (ya da macOS onu geçici bir
     /// kopyadan çalıştırsa da) indirip doğrulamak mümkündür. Yerine koyup koyamayacağına `install` bakar.
     static func prepare(release: ReleaseInfo, asset: ReleaseAsset, current: AppVersion,
-                        download: Download, progress: @escaping @Sendable (Double) -> Void) async throws -> Prepared {
+                        download: Download, progress: @escaping @Sendable (Double) -> Void,
+                        verifying: @escaping @Sendable () -> Void = {}) async throws -> Prepared {
         var destination: URL?
         if case .success(let url) = installLocation() { destination = url }
         let own: CodeSignature.Identity
@@ -144,6 +172,7 @@ enum UpdateInstaller {
         do {
             let zip = work.appendingPathComponent("update.zip")
             try await download.fetch(asset.url, expectedSize: asset.size, to: zip, progress: progress)
+            verifying()
             let prepared = try verifyArchive(at: zip, in: work, identity: own, expectedSize: asset.size,
                                              expectedSHA256: asset.sha256, expectedVersion: release.version, newerThan: current)
             try? FileManager.default.removeItem(at: zip)
@@ -182,6 +211,16 @@ enum UpdateInstaller {
             throw Failure.archive(.corrupt(error.localizedDescription))
         }
 
+        // Program dosyasının yerleşimi olağan mı? İmza her işlemci dilimini kendi içinde mühürler ama dilimlerin
+        // dosyadaki yerini mühürlemez: gerçek, imzalı dilimler yeniden dizilerek açılmayan (ve macOS çekirdeğini
+        // çökertebilen) bir dosya üretilebilir ve imza doğrulaması bunu kabul eder. Bu denetim dosyayı
+        // ÇALIŞTIRMAZ; yalnızca başlığını okur. İmza denetiminden ÖNCE yapılır.
+        let executableURL = app.appendingPathComponent("Contents/MacOS/\(appName)")
+        guard let binary = try? Data(contentsOf: executableURL, options: .mappedIfSafe) else { throw Failure.wrongApp }
+        guard let processors = MachOLayout.architectures(of: binary) else {
+            throw Failure.unexpectedContent("Contents/MacOS/\(appName)")
+        }
+
         // Asıl güvence: mühür sağlam ve imzacı biziz.
         if case .failure(let failure) = CodeSignature.verify(bundleAt: app, satisfies: own.requirement) {
             throw Failure.signature(failure)
@@ -206,14 +245,8 @@ enum UpdateInstaller {
         if let stray = BundleContents.firstUnexpected(in: listing, sealed: sealed, executable: executable) {
             throw Failure.unexpectedContent(stray)
         }
-        // Bu Mac'in işlemcisinde çalışmayan bir paket, çalışan kopyanın yerine konmamalı.
-        #if arch(arm64)
-        let architecture = NSBundleExecutableArchitectureARM64
-        #else
-        let architecture = NSBundleExecutableArchitectureX86_64
-        #endif
-        guard let architectures = Bundle(url: app)?.executableArchitectures,
-              architectures.contains(NSNumber(value: architecture)) else { throw Failure.wrongArchitecture }
+        // Bu Mac'te çalışmayan bir paket, çalışan kopyanın yerine konmamalı.
+        guard processors.contains(where: runnableCPUs.contains) else { throw Failure.wrongArchitecture }
         if let expectedVersion, version != expectedVersion { throw Failure.versionMismatch(found: version.description) }
         if let current, version <= current { throw Failure.notNewer(found: version.description) }
         if let minimum = info["LSMinimumSystemVersion"] as? String, let required = AppVersion(minimum) {
@@ -238,6 +271,12 @@ enum UpdateInstaller {
         case .failure(let problem): throw Failure.notInstallable(problem)
         }
         guard case .success(let own) = identity() else { throw Failure.notInstallable(.unsignedBuild) }
+        // "Daha yeni" ölçütü DİSKTEKİ pakettir, çalışan sürecin belleğindeki sürüm değil: paket bu süreç
+        // çalışırken (ör. komut satırından) zaten güncellendiyse, üzerine daha eski bir sürüm konmamalı.
+        if let info = NSDictionary(contentsOf: destination.appendingPathComponent("Contents/Info.plist")) as? [String: Any],
+           let text = info["CFBundleShortVersionString"] as? String, let onDisk = AppVersion(text), prepared.version <= onDisk {
+            throw Failure.notNewer(found: prepared.version.description)
+        }
 
         // Kurulu paketin İÇİNE asla yazılmaz (yarım güncellenmiş, imzası bozuk bir paket bırakmamak ve macOS'in
         // "uygulama yönetimi" korumasına takılmamak için). Bunun yerine paketin TAMAMI yer değiştirir; bunun
@@ -429,7 +468,8 @@ enum UpdateInstaller {
             configuration.timeoutIntervalForRequest = 30
             configuration.timeoutIntervalForResource = resourceTimeout
             configuration.waitsForConnectivity = false
-            configuration.httpAdditionalHeaders = ["User-Agent": UpdateChecker.userAgent]
+            // Dil başlığı sabitlenir: sistem yoksa kullanıcının dil tercihlerini ekler (gereksiz bir bilgi).
+            configuration.httpAdditionalHeaders = ["User-Agent": UpdateChecker.userAgent, "Accept-Language": "en"]
             return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         }
 

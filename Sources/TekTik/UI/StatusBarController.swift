@@ -87,6 +87,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             update.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: nil)
             menu.addItem(update)
             menu.addItem(.separator())
+        } else if case .needsRestart(let release) = state.updates.phase {
+            let update = make(T("TekTık \(release.version) kuruldu — yeniden başlatılmalı…", "TekTık \(release.version) installed — restart needed…"),
+                              #selector(showUpdate))
+            update.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
+            menu.addItem(update)
+            menu.addItem(.separator())
+        } else if case .stranded = state.updates.phase {
+            let update = make(T("Güncelleme yarıda kaldı…", "The update was interrupted…"), #selector(showUpdate))
+            update.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+            menu.addItem(update)
+            menu.addItem(.separator())
         }
 
         switch state.status {

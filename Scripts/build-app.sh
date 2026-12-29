@@ -12,6 +12,7 @@
 #   TEKTIK_UPDATE_REPO=kisi/depo  uygulamanın güncellemeleri izleyeceği GitHub deposu (boş: denetim kapalı)
 #   TEKTIK_REQUIRE_UNIVERSAL=1  evrensel (Apple silicon + Intel) derleme başarısızsa tek mimariye düşme, dur
 #   TEKTIK_TEST_HOOKS=1         sınama kancalarını derle (README › Geliştirme). Böyle bir derleme YAYIMLANMAZ.
+#   TEKTIK_RELEASE_BUILD=1      yayın derlemesi (Scripts/release.sh verir): "kaynaktan derlendi" işareti konmaz
 #
 # İmza hakkında: macOS, verdiğin denetim iznini uygulamanın imzasına bağlar. Geçici (ad-hoc) imzada her
 # yeniden derleme izni geçersiz kılar. Bu yüzden betik, yalnızca bu projeye ait, sistem anahtar zincirine
@@ -196,6 +197,20 @@ elif ensure_identity; then
   # Yerel kimlik sağlamken imzalama başarısız olursa bu bir hatadır: sessizce ad-hoc imzaya düşülmez
   # (ad-hoc imza, daha önce verilen izni geçersiz kılardı).
   codesign --force --options runtime --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_NAME" --identifier "$BUNDLE_ID" "$APP"
+  # Bu derleme, yayımlanan sürümlerle aynı kimliği mi taşıyor? Depoyu indirip kendi Mac'inde derleyen birinin
+  # .signing/ klasörü (ve dolayısıyla imzası) farklıdır: yayımlanan paketler o kopyada "başka kaynaktan" diye
+  # reddedilirdi. Böyle derlemeler işaretlenir; uygulama güncellemeyi kurmaya çalışmaz, "yeniden derle" der.
+  IDENTITY_FILE="$ROOT/Resources/release-identity.txt"
+  if [ "${TEKTIK_RELEASE_BUILD:-0}" != "1" ] && [ -f "$IDENTITY_FILE" ]; then
+    EXPECTED="$(grep -v '^#' "$IDENTITY_FILE" | sed -e '/^[[:space:]]*$/d' | head -1)"
+    ACTUAL="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => //p')"
+    if [ "$ACTUAL" != "$EXPECTED" ]; then
+      /usr/libexec/PlistBuddy -c 'Add :TekTikSourceBuild bool true' "$APP/Contents/Info.plist"
+      codesign --force --options runtime --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_NAME" --identifier "$BUNDLE_ID" "$APP"
+      echo "  (kaynaktan derleme: imza yayın kimliğinden farklı; bu kopya güncellemeleri kendisi kurmaz,"
+      echo "   yeni sürüm çıkınca haber verir — güncellemek için: git pull && Scripts/build-app.sh --install)"
+    fi
+  fi
   echo "▸ Yerel kimlikle imzalandı ($SIGN_NAME)."
 else
   echo "✗ Yerel kimlikle imzalanamadı. Geçici imza için:  Scripts/build-app.sh --adhoc" >&2

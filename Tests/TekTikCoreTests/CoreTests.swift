@@ -1062,6 +1062,78 @@ final class ZipArchiveTests: XCTestCase {
         XCTAssertThrowsError(try ZipArchive(data: nested).validate(root: "TekTik.app"))
     }
 
+    func testRejectsDeepLongAndSpecialNames() throws {
+        // Sınırsız derinlik: küçük bir arşivle çok sayıda klasör ve silinemeyecek uzunlukta yollar.
+        let deep = "TekTik.app/" + Array(repeating: "d", count: ZipArchive.maxDepth).joined(separator: "/")
+        XCTAssertThrowsError(try ZipArchive(data: storedZip([file(deep)])).validate(root: "TekTik.app"))
+        let fits = "TekTik.app/" + Array(repeating: "d", count: ZipArchive.maxDepth - 1).joined(separator: "/")
+        XCTAssertNoThrow(try ZipArchive(data: storedZip([file(fits)])).validate(root: "TekTik.app"))
+        let long = "TekTik.app/" + String(repeating: "a", count: 200) + "/" + String(repeating: "b", count: 200)
+        XCTAssertThrowsError(try ZipArchive(data: storedZip([file(long)])).validate(root: "TekTik.app"))
+        // ".." ile başlayan adlar (çekirdeğin özel yorumladığı "..namedfork" dahil).
+        for name in ["TekTik.app/..namedfork/rsrc", "TekTik.app/Contents/..x", "TekTik.app/...", "TekTik.app/..namedfork/"] {
+            XCTAssertThrowsError(try ZipArchive(data: storedZip([file(name)])).validate(root: "TekTik.app"), name)
+        }
+        // Tek nokta ile başlayan olağan adlar serbest.
+        XCTAssertNoThrow(try ZipArchive(data: storedZip([file("TekTik.app/.gizli")])).validate(root: "TekTik.app"))
+    }
+
+    /// Dosya sisteminin "aynı ad" saydığı ama ön süzgecin ayırt edemediği yazımlar (ß = ss, ſ = s …): iki
+    /// klasör ya ayrı ayrı oluşur ya da açma durur; hiçbir durumda tek klasöre KARIŞMAZ.
+    func testFoldingTheFilesystemKnowsButWeDoNotNeverMerges() throws {
+        let pairs: [(String, String)] = [("straße", "strasse"), ("ſ", "s"), ("ς", "σ"), ("ǆ", "ǅ"), ("İ", "i\u{307}")]
+        for (index, pair) in pairs.enumerated() {
+            let zip = storedZip([file("TekTik.app/\(pair.0)/a", "1"), file("TekTik.app/\(pair.1)/b", "2")])
+            let out = work.appendingPathComponent("katlama-\(index)")
+            try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+            do {
+                let app = try ZipArchive(data: zip).extract(to: out, root: "TekTik.app")
+                let names = rawNames(in: app)
+                XCTAssertEqual(names.count, 2, "\(pair): iki ayrı klasör bekleniyordu")
+                for name in names {
+                    XCTAssertEqual(rawNames(in: app.appendingPathComponent(String(decoding: name, as: UTF8.self))).count, 1, "\(pair)")
+                }
+            } catch {
+                XCTAssertEqual(rawNames(in: out).count, 0, "\(pair): başarısız açma kalıntı bırakmamalı")
+            }
+        }
+    }
+
+    func testFailedExtractionLeavesNothingBehind() throws {
+        // Çok fazla klasör: açma yarıda durur ve o ana dek yazdıklarını siler.
+        var items = [file("TekTik.app/Contents/Info.plist", "bilgi")]
+        for index in 0...ZipArchive.maxDirectories { items.append(folder("TekTik.app/k\(index)/")) }
+        let out = work.appendingPathComponent("yarim")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try ZipArchive(data: storedZip(items)).extract(to: out, root: "TekTik.app"))
+        XCTAssertEqual(rawNames(in: out).count, 0)
+
+        // Hedef zaten varsa DOKUNULMAZ (bizim oluşturmadığımız bir şeyi silmeyiz).
+        let existing = out.appendingPathComponent("TekTik.app")
+        try FileManager.default.createDirectory(at: existing, withIntermediateDirectories: true)
+        try Data("dokunma".utf8).write(to: existing.appendingPathComponent("not"))
+        XCTAssertThrowsError(try ZipArchive(data: storedZip([file("TekTik.app/a")])).extract(to: out, root: "TekTik.app"))
+        XCTAssertEqual(try String(contentsOf: existing.appendingPathComponent("not"), encoding: .utf8), "dokunma")
+    }
+
+    func testPermissionsDoNotDependOnUmask() throws {
+        let zip = storedZip([file("TekTik.app/Contents/Info.plist", "bilgi"),
+                             file("TekTik.app/Contents/MacOS/TekTik", "x", mode: 0o100755)])
+        let out = work.appendingPathComponent("umask")
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let previous = umask(0o077)
+        defer { umask(previous) }
+        let app = try ZipArchive(data: zip).extract(to: out, root: "TekTik.app")
+        func mode(_ url: URL) throws -> Int {
+            ((try FileManager.default.attributesOfItem(atPath: url.path))[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        }
+        XCTAssertEqual(try mode(app), 0o755)
+        XCTAssertEqual(try mode(app.appendingPathComponent("Contents")), 0o755)
+        XCTAssertEqual(try mode(app.appendingPathComponent("Contents/MacOS")), 0o755)
+        XCTAssertEqual(try mode(app.appendingPathComponent("Contents/MacOS/TekTik")), 0o755)
+        XCTAssertEqual(try mode(app.appendingPathComponent("Contents/Info.plist")), 0o644)
+    }
+
     func testRejectsInvalidUTF8AndControlBytes() throws {
         for bad: [UInt8] in [[0xFF, 0xFE], [0x61, 0x00, 0x62], [0x61, 0x0A], [0x61, 0x5C, 0x62], [0xC3], [0xED, 0xA0, 0x80]] {
             let zip = storedZip([file("TekTik.app/Contents/Info.plist"), (Array("TekTik.app/".utf8) + bad, [1], 0o100644)])
@@ -1126,5 +1198,91 @@ final class BundleContentsTests: XCTestCase {
         XCTAssertEqual(listing.others, bytes(["Contents/bag"]))
         XCTAssertNil(BundleContents.list(root.appendingPathComponent("yok")))
         XCTAssertNil(BundleContents.list(root, limit: 2))
+    }
+}
+
+/// Bu testler yalnızca bayt dizileri kurar ve başlıklarını denetler; hiçbir dosya ÇALIŞTIRILMAZ.
+final class MachOLayoutTests: XCTestCase {
+    let arm64: UInt32 = 0x0100_000C, x86: UInt32 = 0x0100_0007
+
+    func be(_ value: UInt32) -> [UInt8] { [UInt8(value >> 24), UInt8((value >> 16) & 0xFF), UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF)] }
+    func le(_ value: UInt32) -> [UInt8] { be(value).reversed() }
+
+    /// `size` baytlık sahte bir dilim: 64 bit Mach-O başlığı + dolgu.
+    func slice(_ cpu: UInt32, size: Int, subtype: UInt32 = 0, magic: UInt32 = 0xFEED_FACF) -> [UInt8] {
+        var bytes = le(magic) + le(cpu) + le(subtype)
+        bytes += [UInt8](repeating: 0xAA, count: size - bytes.count)
+        return bytes
+    }
+
+    /// Verilen dilimleri verilen konumlara yerleştirerek evrensel bir dosya kurar.
+    func fat(_ slices: [(cpu: UInt32, offset: Int, body: [UInt8])], align: UInt32 = 14, magic: UInt32 = 0xCAFE_BABE,
+             count: UInt32? = nil, trailing: Int = 0, subtype: UInt32 = 0) -> Data {
+        var out = be(magic) + be(count ?? UInt32(slices.count))
+        for item in slices {
+            out += be(item.cpu) + be(subtype) + be(UInt32(item.offset)) + be(UInt32(item.body.count)) + be(align)
+        }
+        for item in slices {
+            if out.count < item.offset { out += [UInt8](repeating: 0, count: item.offset - out.count) }
+            out.replaceSubrange(item.offset..<min(out.count, item.offset + item.body.count), with: [])
+            out += item.body
+        }
+        out += [UInt8](repeating: 0, count: trailing)
+        return Data(out)
+    }
+
+    func testAcceptsTheLayoutsTheToolchainProduces() {
+        XCTAssertEqual(MachOLayout.architectures(of: Data(slice(arm64, size: 8192))), [.arm64])
+        XCTAssertEqual(MachOLayout.architectures(of: Data(slice(x86, size: 8192))), [.x86_64])
+        // Gerçek pakettekiyle aynı düzen: x86_64 16384'te, arm64 ondan sonraki ilk 16 KB sınırında.
+        let first = slice(x86, size: 20_000), second = slice(arm64, size: 30_000)
+        let universal = fat([(x86, 0x4000, first), (arm64, 0xC000, second)])
+        XCTAssertEqual(MachOLayout.architectures(of: universal), [.x86_64, .arm64])
+        XCTAssertEqual(MachOLayout.architectures(of: fat([(arm64, 0x4000, second)])), [.arm64])
+        // Dilim bir veri dilimi olarak (başka bir Data'nın parçası) verildiğinde de çalışır.
+        let padded = Data([1, 2, 3]) + universal
+        XCTAssertEqual(MachOLayout.architectures(of: padded[3...]), [.x86_64, .arm64])
+    }
+
+    /// İmza doğrulamasından geçebilen ama açılmayan (ve macOS çekirdeğini çökertebilen) yeniden dizilimler.
+    func testRejectsRearrangedUniversalFiles() {
+        let a = slice(x86, size: 20_000), b = slice(arm64, size: 30_000)
+        // Dilim sayfa sınırına oturmuyor (başlığın hemen ardında).
+        XCTAssertNil(MachOLayout.architectures(of: fat([(arm64, 48, b), (x86, 0x8000, a)])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000 + 48, b)])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x1000, a), (arm64, 0x8000, b)])))   // 4 KB sınırı yetmez
+        // Aynı işlemci için ikinci (doğrulanmayan) dilim.
+        XCTAssertNil(MachOLayout.architectures(of: fat([(arm64, 0x4000, b), (x86, 0xC000, a), (arm64, 0x14000, b)])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(arm64, 0x4000, b), (arm64, 0xC000, b)])))
+        // Dilimler arasında hizalamadan fazla boşluk, örtüşen dilimler, sondaki fazlalık.
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0x10000, b)])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x8000, a), (arm64, 0x10000, b)])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0x4000, b)])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000, b)], trailing: 1)))
+        // Dizin dosyadan büyük bir dilim bildiriyor.
+        var lying = fat([(x86, 0x4000, a), (arm64, 0xC000, b)])
+        lying.removeLast(100)
+        XCTAssertNil(MachOLayout.architectures(of: lying))
+    }
+
+    func testRejectsUnknownOrInconsistentHeaders() {
+        let a = slice(x86, size: 20_000), b = slice(arm64, size: 30_000)
+        XCTAssertNil(MachOLayout.architectures(of: Data()))
+        XCTAssertNil(MachOLayout.architectures(of: Data("#!/bin/sh\necho merhaba, bu bir betik dosyasıdır\n".utf8)))
+        XCTAssertNil(MachOLayout.architectures(of: Data(slice(arm64, size: 8192, magic: 0xFEED_FACE))))   // 32 bit
+        XCTAssertNil(MachOLayout.architectures(of: Data(slice(0x0100_0012, size: 8192))))                 // başka işlemci
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000, b)], magic: 0xCAFE_BABF)))   // 64 bit dizin
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000, b)], count: 0)))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000, b)], count: 3)))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000, b)], count: 0xFFFF_FFFF)))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000, b)], align: 31)))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(x86, 0x4000, a), (arm64, 0xC000, b)], align: 2)))
+        // Dizin "arm64" diyor ama dilimin kendi başlığı başka işlemci (ya da Mach-O değil).
+        XCTAssertNil(MachOLayout.architectures(of: fat([(arm64, 0x4000, a)])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(arm64, 0x4000, [UInt8](repeating: 0, count: 20_000))])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(arm64, 0x4000, slice(arm64, size: 100))])))
+        XCTAssertNil(MachOLayout.architectures(of: fat([(arm64, 0x4000, slice(arm64, size: 20_000, subtype: 2))])))
+        // Yalnızca başlık: dilim yok.
+        XCTAssertNil(MachOLayout.architectures(of: Data(be(0xCAFE_BABE) + be(1) + [UInt8](repeating: 0, count: 40))))
     }
 }

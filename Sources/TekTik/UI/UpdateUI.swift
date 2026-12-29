@@ -233,8 +233,11 @@ struct UpdateBannerView: View {
             // Paketin kendisine güvenilemiyorsa kullanıcı aynı paketi elle indirmeye yönlendirilmez.
             if failure.isTrustFailure { text(UpdateController.trustWarning) }
             HStack(spacing: 8) {
-                Button(T("Yeniden Dene", "Try Again")) { updates.retryInstall() }
-                    .buttonStyle(BannerPrimaryButtonStyle())
+                // Bu Mac'e uymayan sürüm yeniden denemekle kurulmaz.
+                if !failure.isIncompatibility {
+                    Button(T("Yeniden Dene", "Try Again")) { updates.retryInstall() }
+                        .buttonStyle(BannerPrimaryButtonStyle())
+                }
                 if !failure.isTrustFailure {
                     Button(T("İndirme Sayfası", "Download Page")) { updates.openReleasePage() }
                 }
@@ -374,8 +377,10 @@ struct UpdateSection: View {
             }
         case .downloading:
             Button(T("Vazgeç", "Cancel")) { updates.cancelDownload() }
-        case .installFailed:
-            Button(T("Yeniden Dene", "Try Again")) { updates.retryInstall() }
+        case .installFailed(_, let failure):
+            if !failure.isIncompatibility {
+                Button(T("Yeniden Dene", "Try Again")) { updates.retryInstall() }
+            }
         case .manual(_, let exported, _):
             if exported != nil {
                 Button(T("Finder’da Göster", "Show in Finder")) { updates.revealExported() }
@@ -425,11 +430,9 @@ struct UpdateSection: View {
                     Button(T("Sürüm Sayfası", "Release Page")) { updates.openReleasePage() }
                         .buttonStyle(.link)
                 }
-                if !isManual {
-                    // Sürüm kaydı bayatlamış olabilir (paket yeniden yüklendi, sürüm geri çekildi).
-                    Button(T("Yeniden Denetle", "Check Again")) { updates.checkNow() }
-                        .buttonStyle(.link)
-                }
+                // Sürüm kaydı bayatlamış olabilir (paket yeniden yüklendi, sürüm geri çekildi, yenisi çıktı).
+                Button(T("Yeniden Denetle", "Check Again")) { updates.checkNow() }
+                    .buttonStyle(.link)
                 Spacer()
                 if case .available = updates.phase {
                     if isSkipped(release) {
@@ -440,6 +443,12 @@ struct UpdateSection: View {
                             .controlSize(.small)
                     }
                 }
+            }
+            if let failure = updates.lastCheckFailure {
+                Label(T("Yeniden denetlenemedi; eldeki bilgi gösteriliyor. ", "Could not check again; showing what is already known. ")
+                      + UpdateController.describe(failure), systemImage: "wifi.exclamationmark")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
             if case .available = updates.phase, updates.installMode(for: release) != .selfInstall,
                let problem = updates.selfInstallProblem {
@@ -454,11 +463,6 @@ struct UpdateSection: View {
 
     private var isTrustFailure: Bool {
         if case .installFailed(_, let failure) = updates.phase { return failure.isTrustFailure }
-        return false
-    }
-
-    private var isManual: Bool {
-        if case .manual = updates.phase { return true }
         return false
     }
 

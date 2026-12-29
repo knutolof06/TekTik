@@ -15,6 +15,14 @@ enum CommandLineTools {
     @MainActor
     static func runIfRequested() {
         let arguments = CommandLine.arguments
+        // Değer bekleyen bir komut değersiz verildiyse, komut satırı aracı yerine uygulamanın (arayüzle)
+        // açılması şaşırtıcı olurdu: hata verip çık.
+        for flag in ["--verify-update", "--install-update", "--render-snapshots"] {
+            if let index = arguments.firstIndex(of: flag), arguments.count <= index + 1 || arguments[index + 1].hasPrefix("--") {
+                emit(["ok": false, "error": "\(flag): eksik değer (dosya ya da klasör yolu bekleniyor)"])
+                exit(2)
+            }
+        }
         if arguments.contains("--self-check") {
             selfCheck()
             exit(0)

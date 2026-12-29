@@ -44,7 +44,14 @@ public enum BundleContents {
             return false
         }
         defer { closedir(handle) }
-        while let entry = readdir(handle) {
+        while true {
+            // readdir hem klasör bittiğinde hem hata olduğunda boş döner; hata "liste tamam" sayılmamalı
+            // (yoksa okunamayan kısımdaki mühür dışı bir dosya gözden kaçardı).
+            errno = 0
+            guard let entry = readdir(handle) else {
+                if errno != 0 { return false }
+                break
+            }
             let length = Int(entry.pointee.d_namlen)
             let name: [UInt8] = withUnsafePointer(to: &entry.pointee.d_name) { pointer in
                 pointer.withMemoryRebound(to: UInt8.self, capacity: length) { Array(UnsafeBufferPointer(start: $0, count: length)) }

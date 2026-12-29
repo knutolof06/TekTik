@@ -151,11 +151,14 @@ kurulur; biri bile tutmazsa kurulu uygulamaya dokunulmaz:
    adı ve sürüm etiketinden kurulur). GitHub boyut ve SHA-256 özeti bildirdiyse onlar da tutmalıdır; bunlar
    yalnızca aktarım bozulmasına karşıdır, güvence sayılmaz,
 2. arşivde yalnızca `TekTik.app/` altında düz dosya ve klasörler vardır (sembolik bağ, `..`, mutlak yol yok;
-   adlar bayt bayt ayrıştırılır ve her dosya üst klasörüne göre, var olanın üzerine yazmadan oluşturulur),
+   adlar bayt bayt ayrıştırılır ve her dosya üst klasörüne göre, var olanın üzerine yazmadan oluşturulur;
+   derinlik, ad uzunluğu ve klasör sayısı sınırlıdır, yarıda kalan açma kalıntı bırakmaz),
 3. **kod imzası sağlamdır ve çalışan TekTık'ınkiyle aynı kimlikten gelir** (asıl güvence budur: GitHub hesabı
    ele geçirilse bile imzalama anahtarı olmayan biri kurulabilir bir güncelleme üretemez),
 4. pakette imzanın adını saymadığı tek bir dosya ya da klasör yoktur (imza kurallarının kapsam dışı bıraktığı
-   `.DS_Store` gibi adlar dahil),
+   `.DS_Store` gibi adlar dahil) ve program dosyasının iç yerleşimi derleme araçlarının ürettiği biçimdedir
+   (imza, işlemci dilimlerinin dosyadaki *yerini* mühürlemez; yeniden dizilmiş bir dosya açılmaz, hatta macOS'i
+   çökertebilir. Bu denetim dosyayı çalıştırmadan, yalnızca başlığını okuyarak yapılır),
 5. paket gerçekten TekTık'tır, bu Mac'in işlemcisinde çalışır, sürümü kurulu olandan yenidir ve duyurulan
    sürümle aynıdır.
 
@@ -164,6 +167,11 @@ indirildiği yerden çalışıyor) **doğrulanmış** yeni sürüm İndirilenler
 onu Uygulamalar'a sürüklemen yeter. İmza doğrulamasından geçmeyen bir paket için TekTık seni indirme sayfasına
 yönlendirmez ve “elle de kurma” diye uyarır. Geçici (ad-hoc) imzalı derlemeler hiçbir paketi doğrulayamaz;
 yalnızca yeni sürümü haber verip sürüm sayfasını açar.
+
+**Kaynaktan derlediysen.** Depoyu indirip kendi Mac'inde derlediğin kopya, yayımlanan sürümlerden farklı bir
+kimlikle imzalanır (imzalama anahtarı depoda yoktur; her Mac kendi `.signing/` klasörünü üretir). Böyle bir kopya
+yayımlanan paketleri doğrulayamaz; bu yüzden onları kurmaya çalışmaz, yalnızca yeni sürümü haber verir.
+Güncellemek için: `git pull`, ardından `Scripts/build-app.sh --install`.
 
 Güncelleme kaynağı her kopyanın içine yazılıdır (`knutolof06/TekTik`). Depoyu yeniden adlandırır ya da başka bir
 hesaba taşırsan GitHub eski adresi yönlendirdiği sürece güncellemeler sürer; eski ad başkasına geçerse kurulu
@@ -175,7 +183,7 @@ TekTık hiçbir veri toplamaz ve göndermez. Yalnızca fare tuşu basışların�
 dinlemez, tıklamanın içeriğini kaydetmez. Ayarlar ve istatistikler yalnızca bu Mac'te (UserDefaults) durur.
 Ağa tek bir nedenle bağlanır: yeni sürüm var mı diye GitHub'a bakmak (ve onaylarsan o sürümü indirmek). Bu
 isteklerde çerez, kimlik ya da kullanım bilgisi yoktur; yalnızca uygulamanın adı ve kurulu sürüm numarası
-(`TekTik/1.0.0`) gider ve GitHub, her web isteğinde olduğu gibi IP adresini görür. Denetimi kapatırsan TekTık
+(`TekTik/1.0.0`) gider (sistemin kendiliğinden ekleyeceği dil tercihi başlığı sabit bir değerle değiştirilir) ve GitHub, her web isteğinde olduğu gibi IP adresini görür. Denetimi kapatırsan TekTık
 ağa kendiliğinden hiç bağlanmaz.
 
 ## Geliştirme
